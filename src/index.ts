@@ -95,8 +95,10 @@ if (fs.existsSync(uiDistPath)) {
   });
 }
 
-// Try preferred port, then scan up to 10 ports above it
-function startHttpServer(port: number, retries = 10): Promise<{ server: ReturnType<typeof app.listen>; port: number }> {
+// Try preferred port, then scan above it. The range must be wider than the
+// number of instances that can plausibly be alive at once; 10 was narrower
+// than the observed leak and every launch past the 11th had nowhere to bind.
+function startHttpServer(port: number, retries = 40): Promise<{ server: ReturnType<typeof app.listen>; port: number }> {
   return new Promise((resolve, reject) => {
     const server = app.listen(port, () => {
       resolve({ server, port });
@@ -113,11 +115,24 @@ function startHttpServer(port: number, retries = 10): Promise<{ server: ReturnTy
   });
 }
 
-const { server: httpServer, port: actualPort } = await startHttpServer(PREFERRED_PORT);
-log(`HTTP server: http://localhost:${actualPort}`);
+// The HTTP server is the browser map, a convenience. The MCP stdio channel is
+// the contract. A failure here used to reject a top-level await BEFORE the
+// process error handlers below were even registered, killing the process and
+// surfacing to Claude Code as CONNECTION_CLOSED. Degrade instead of dying.
+let httpServer: ReturnType<typeof app.listen> | null = null;
+let actualPort: number | null = null;
+try {
+  const started = await startHttpServer(PREFERRED_PORT);
+  httpServer = started.server;
+  actualPort = started.port;
+  log(`HTTP server: http://localhost:${actualPort}`);
+} catch (err) {
+  log(`HTTP server unavailable (${(err as Error).message}). MCP tools still work; the browser map is disabled for this session.`);
+}
 
 // Write the active port so the open_map tool and scripts can find it
 const portFile = path.join(DATA_DIR, 'port');
+if (actualPort !== null) {
 // Diagnostics: if a DIFFERENT port is already recorded for this project, another
 // instance may be serving it. Concurrent instances each hold their own in-memory
 // store and persist to the same model.json (last-writer-wins) — surface it.
@@ -128,10 +143,15 @@ try {
   }
 } catch { /* ignore */ }
 fs.writeFileSync(portFile, String(actualPort), 'utf-8');
+}
 
 // ─── WebSocket ─────────────────────────────────────────────────
 
-const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+// Without an HTTP server there is nothing to upgrade from. noServer keeps the
+// object real so every broadcast below stays a no-op instead of a crash.
+const wss = httpServer
+  ? new WebSocketServer({ server: httpServer, path: '/ws' })
+  : new WebSocketServer({ noServer: true });
 
 wss.on('connection', (ws: WebSocket) => {
   log('Browser connected via WebSocket');
@@ -202,20 +222,36 @@ process.on('unhandledRejection', (reason) => {
 
 // ─── Graceful Shutdown ─────────────────────────────────────────
 
+let shuttingDown = false;
 function shutdown() {
+  // Several triggers fire for one exit (stdin end + close, then a signal).
+  if (shuttingDown) return;
+  shuttingDown = true;
   log('Shutting down...');
-  store.persistToDisk();
+  try { store.persistToDisk(); } catch (err) { log('Persist failed on shutdown:', (err as Error).message); }
   try {
     // Only remove the port file if it still points at THIS instance — don't clobber
     // a port file another instance may have written after taking over the project.
-    if (fs.readFileSync(portFile, 'utf-8').trim() === String(actualPort)) {
+    if (actualPort !== null && fs.readFileSync(portFile, 'utf-8').trim() === String(actualPort)) {
       fs.unlinkSync(portFile);
     }
   } catch { /* already gone */ }
-  httpServer.close();
-  wss.close();
+  try { httpServer?.close(); } catch { /* not listening */ }
+  try { wss.close(); } catch { /* not listening */ }
   process.exit(0);
 }
 
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+
+// ─── Lifecycle: the stdio pipe IS the session ─────────────────
+// Claude Code ends an MCP server by closing the stdio pipes, not by signalling.
+// Windows has no real SIGTERM, so the two handlers above never fired there, and
+// the listening HTTP + WebSocket servers held the event loop open forever: every
+// finished session left a live process still holding its port. Measured on
+// 2026-08-29: 11 orphans in 38 minutes, which exhausted the whole scan range.
+// The transport closing is the authoritative signal; stdin end/close cover the
+// case where the pipe dies before the transport notices.
+transport.onclose = shutdown;
+process.stdin.on('end', shutdown);
+process.stdin.on('close', shutdown);
